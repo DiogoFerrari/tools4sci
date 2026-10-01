@@ -1,5 +1,6 @@
 ## [Unreleased]
 
+* Fixed LaTeX table-caption inference when captions contain braced commands.
 * Made table markup automatic by default and infer missing captions and labels
   from provided LaTeX table text.
 * Added Org table markup output to `save_table`, with independently optional

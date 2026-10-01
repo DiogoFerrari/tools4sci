@@ -1,5 +1,4 @@
 import os
-import re
 import altair as alt
 from plotnine import ggplot
 from typing import Literal
@@ -13,7 +12,8 @@ __all__ = ['save_table',
 def save_table(fn, tab, tab_latex=None, exts=["xlsx", 'csv', 'tex'],
                kws_latex={}, kws_xlsx={}, kws_csv={"separator":';'},
                caption=None, label=None,
-               print_markup: Literal['latex', 'org'] = 'org'):
+               print_markup: Literal['latex', 'org'] = False
+               ):
     """
     Saves a given table in multiple file formats.
 
@@ -103,20 +103,62 @@ def __infer_table_markup__(fn, tab_latex, label=None, caption=None):
 
     if tab_latex is not None:
         if label is None:
-            match = re.search(r"\\label\s*\{([^}]*)\}", tab_latex)
-            if match:
-                label = match.group(1)
+            label = __extract_latex_command_argument__(tab_latex, "label")
         if caption is None:
-            match = re.search(
-                r"\\caption(?:\[[^]]*\])?\s*\{([^}]*)\}", tab_latex
-            )
-            if match:
-                caption = match.group(1)
+            caption = __extract_latex_command_argument__(tab_latex, "caption")
 
     label = caption if label is None and caption is not None else label
     label = filename if label is None else label
     caption = label if caption is None else caption
     return label, caption
+
+def __extract_latex_command_argument__(text, command):
+    command_start = f"\\{command}"
+    start = text.find(command_start)
+
+    while start != -1:
+        position = start + len(command_start)
+        if position == len(text) or not text[position].isalpha():
+            position = __skip_whitespace__(text, position)
+
+            if command == "caption" and position < len(text) and \
+                    text[position] == "[":
+                _, position = __extract_balanced_latex_content__(text, position)
+                position = __skip_whitespace__(text, position)
+
+            if position < len(text) and text[position] == "{":
+                value, _ = __extract_balanced_latex_content__(text, position)
+                return value
+        start = text.find(command_start, start + len(command_start))
+
+    return None
+
+def __skip_whitespace__(text, position):
+    while position < len(text) and text[position].isspace():
+        position += 1
+    return position
+
+def __extract_balanced_latex_content__(text, start):
+    delimiters = {"{": "}", "[": "]"}
+    opener = text[start]
+    closer = delimiters[opener]
+    depth = 1
+    position = start + 1
+
+    while position < len(text):
+        character = text[position]
+        if character == "\\":
+            position += 2
+            continue
+        if character == opener:
+            depth += 1
+        elif character == closer:
+            depth -= 1
+            if depth == 0:
+                return text[start + 1:position], position + 1
+        position += 1
+
+    return None, start
 
 def __save_table_print_org_cmd__(fn, label, caption):
     filename = os.path.basename(fn)
@@ -130,11 +172,10 @@ def __save_table_print_org_cmd__(fn, label, caption):
     print(s)
 
 # figures 
-# -------
 def save_figure(fn, g, tab=None, exts=["pdf", 'eps', 'png'],
                 height=None, width=None, png_scale=3,
                 caption=None, label=None,
-                print_markup: Literal['latex', 'org'] = 'latex',
+                print_markup: Literal['latex', 'org'] = False,
                 latex_env="figure*",
                 silently=False
                 ):
@@ -178,8 +219,8 @@ def __save_figure_print_latex_cmd__(label, caption, latex_env):
 
 def __save_figure_print_org_cmd__(label, caption):
     s = f"""
-    #+ATTR_ORG: :width 200/250/300/400/500/600"
-    #+ATTR_LATEX: :width 1\\textwidth :placement [ht!] "
+    #+ATTR_ORG: :width 200/250/300/400/500/600
+    #+ATTR_LATEX: :width 1\\textwidth :placement [ht!]
     #+Name: {label}
     #+CAPTION: {caption}
     [[./tables-and-figures/{label}.pdf]]
