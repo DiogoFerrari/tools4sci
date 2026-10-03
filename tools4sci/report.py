@@ -5,7 +5,7 @@ from .stats import sig_marks
 import numpy as np
 import polars as pl
 
-__all__ = ['models2tab', 'summary', 'summary_tidy']
+__all__ = ['models2tab', 'summary', 'summary_tidy', 'summary_long']
 
 def to_latex(tibble, *args, **kws):
     return tibble.to_latex(*args, **kws)
@@ -28,16 +28,21 @@ def models2tab(models,
                interaction_char = {":":" x "},
                sanitize = True,
                sanitize_option='partial',
-               linebreak=True
+               linebreak=True,
+               models_kws=None
                ):
     """Create a formatted coefficient summary table for fitted models.
 
     Parameters
     ----------
-    models : list or dict
-        Fitted models to include in the table. A list is labeled ``Model 1``,
-        ``Model 2``, and so on. When a dictionary is supplied, its keys are
-        used as the table's column names.
+    models : fitted model, list of fitted models, or dict
+        Fitted models to include in the table. A single model is labeled
+        ``Model 1``; a list or tuple is labeled ``Model 1``, ``Model 2``, and
+        so on. When a dictionary is supplied, its keys are used as the
+        table's column names.
+    models_kws : dict, optional
+        Model-specific display options. For pewate fits,
+        ``{"pewate": {"show_bounds": False}}`` omits the bound columns.
     fit_stats : list of str, optional
         Summary statistics to append below the coefficient rows, in display
         order. Available values are ``"N. Obs."``, ``"R2 (adj)"``,
@@ -47,6 +52,9 @@ def models2tab(models,
     show_ci : bool, default=False
         Whether to show confidence intervals below coefficients. Takes
         precedence over ``show_se`` when both are True.
+        For pewate bounds, the outer confidence interval of the identified
+        set is shown below the bound when either ``show_ci`` or ``show_se``
+        is True.
     show_stars : bool, default=True
         Whether to append significance stars to coefficient estimates.
     linebreak : bool, default=True
@@ -79,20 +87,49 @@ def models2tab(models,
     tidypolars4sci.tibble or str
         The formatted summary table, or its LaTeX representation when
         ``latex`` or ``kws_latex`` is supplied.
+        Each pewate ``ate`` fit contributes ``(P)`` and ``(B)`` columns,
+        followed by its diagnostics and robustness statistics.
     """
-    assert isinstance(models, (list, dict)), "'models' must be a list or dictionary of fitted models"
     kws_latex = kws_latex or {}
+    if models_kws is None:
+        models_kws = {}
+    if not isinstance(models_kws, dict):
+        raise TypeError("models_kws must be a dictionary")
+    pewate_kws = models_kws.get("pewate", {})
+    if not isinstance(pewate_kws, dict):
+        raise TypeError("models_kws['pewate'] must be a dictionary")
+    unknown_pewate_kws = set(pewate_kws) - {"show_bounds"}
+    if unknown_pewate_kws:
+        raise TypeError(f"Unknown pewate model option(s): {sorted(unknown_pewate_kws)}")
+    if "show_bounds" in pewate_kws and not isinstance(pewate_kws["show_bounds"], bool):
+        raise TypeError("models_kws['pewate']['show_bounds'] must be a bool")
 
-    # final_columns will be a list of tuples: (column_name, result_dict, model_instance)
+    # Each column records its model and whether it contains pewate bounds.
     final_columns = []
     # ordered_params will hold the union of parameter names (in order of first appearance)
     ordered_params = []
 
-    if not isinstance(models, dict):
+    if isinstance(models, (list, tuple)):
         models = {f"Model {i+1}":m for i, m in enumerate(models)}
+    elif not isinstance(models, dict):
+        models = {"Model 1": models}
+
+    has_pewate = False
         
     for i, (model_name, m) in enumerate(models.items()):
         # model_name = getattr(m, "model_name", f"Model {i+1}")
+        if __models2tab_is_pewate_ate__(m):
+            has_pewate = True
+            point, point_ci, bounds, bound_ci = __models2tab_extract_pewate__(m)
+            final_columns.append((f"{model_name} (P)", point,
+                                  point_ci if show_ci else None, m, "point"))
+            if pewate_kws.get("show_bounds", True):
+                final_columns.append((f"{model_name} (B)", bounds,
+                                      bound_ci, m, "bound"))
+            for param in point:
+                if param not in ordered_params:
+                    ordered_params.append(param)
+            continue
         res = __models2tab_extract_model_results__(m)
         ci_res = __models2tab_extract_model_confidence_intervals__(m) if show_ci else None
         
@@ -113,7 +150,7 @@ def models2tab(models,
                 col_name = f"{model_name} {y_name}"
                 final_columns.append((col_name, res[outcome],
                                       ci_res[outcome] if ci_res is not None else None,
-                                      m))
+                                      m, "other"))
             # Update ordered_params using the parameter names (the rows of m.params)
             for param in m.params.index:
                 if param not in ordered_params:
@@ -121,30 +158,43 @@ def models2tab(models,
         else:
             # Non-multinomial model: res is a dict mapping parameter name to (est, se, pvalue)
             col_name = model_name
-            final_columns.append((col_name, res, ci_res, m))
+            final_columns.append((col_name, res, ci_res, m, "other"))
             for param in res.keys():
                 if param not in ordered_params:
                     ordered_params.append(param)
     
+    # Group the pewate strata and population parameters under headers.
+    pewate_labels = {}
+    if has_pewate:
+        ordered_params, pewate_labels = __models2tab_group_pewate_params__(ordered_params)
+
     # Build the coefficient table.
     coef_table = pd.DataFrame(index=ordered_params,
-                              columns=[col_name for (col_name, _, _, _) in final_columns])
+                              columns=[col[0] for col in final_columns])
     se_table = pd.DataFrame(index=ordered_params,
-                            columns=[col_name for (col_name, _, _, _) in final_columns])
+                            columns=[col[0] for col in final_columns])
     ci_table = pd.DataFrame(index=ordered_params,
-                            columns=[col_name for (col_name, _, _, _) in final_columns])
+                            columns=[col[0] for col in final_columns])
     
-    for col_name, res, ci_res, m in final_columns:
+    for col_name, res, ci_res, m, kind in final_columns:
         for param in ordered_params:
             if param in res:
-                est, se, p_val = res[param]
-                stars = sig_marks([p_val])[0] if show_stars else ""
-                # coef_table.loc[param, col_name] = f"{est:.{digits}f}{stars}\n({se:.{digits}f})"
-                coef_table.loc[param, col_name] = f"{est:.{digits}f}{stars}"
-                se_table.loc[param, col_name] = f"({se:.{digits}f})"
-                if ci_res is not None:
-                    lower, upper = ci_res[param]
-                    ci_table.loc[param, col_name] = f"({lower:.{digits}f}, {upper:.{digits}f})"
+                if kind == "bound":
+                    lower, upper = res[param]
+                    coef_table.loc[param, col_name] = f"[{lower:.{digits}f}, {upper:.{digits}f}]"
+                    ci_lower, ci_upper = ci_res[param]
+                    detail = f"({ci_lower:.{digits}f}, {ci_upper:.{digits}f})"
+                    se_table.loc[param, col_name] = detail
+                    ci_table.loc[param, col_name] = detail
+                else:
+                    est, se, p_val = res[param]
+                    stars = (sig_marks([p_val])[0]
+                             if show_stars and kind != "point" else "")
+                    coef_table.loc[param, col_name] = f"{est:.{digits}f}{stars}"
+                    se_table.loc[param, col_name] = f"({se:.{digits}f})"
+                    if ci_res is not None:
+                        lower, upper = ci_res[param]
+                        ci_table.loc[param, col_name] = f"({lower:.{digits}f}, {upper:.{digits}f})"
                 if not linebreak:
                     if show_ci:
                         coef_table.loc[param, col_name] += f" {ci_table.loc[param, col_name]}"
@@ -154,18 +204,24 @@ def models2tab(models,
                 coef_table.loc[param, col_name] = ""
                 se_table.loc[param, col_name] = ""
                 ci_table.loc[param, col_name] = ""
-    # print(coef_table )
-    # print(se_table )
+    if pewate_labels:
+        coef_table = coef_table.rename(index=pewate_labels)
+        se_table = se_table.rename(index=pewate_labels)
+        ci_table = ci_table.rename(index=pewate_labels)
     if linebreak and show_ci:
         coef_table = __models2tab_combine_tables__(coef_table, ci_table)
     elif linebreak and show_se:
         coef_table = __models2tab_combine_tables__(coef_table, se_table)
+    if linebreak and (show_ci or show_se):
+        # Drop the empty second line under the pewate group headers.
+        headers = coef_table.index.isin(PEWATE_PARAMETER_GROUPS)
+        coef_table = coef_table[~(headers & coef_table.index.duplicated())]
 
     # Build the summary statistics for each column.
     stats_dict = {}
-    for col_name, res, ci_res, m in final_columns:
+    for col_name, res, ci_res, m, kind in final_columns:
         # Observations
-        n_obs = int(m.nobs) if hasattr(m, "nobs") else ""
+        n_obs = int(m.nobs) if kind != "bound" and hasattr(m, "nobs") else ""
         
         # R2 (adjusted) or pseudo R2
         if hasattr(m, "rsquared_adj"):
@@ -207,7 +263,7 @@ def models2tab(models,
             se_type = "clustered"
         else:
             se_type = cov_type
-        se_type = se_type.title()
+        se_type = "" if kind in ("point", "bound") else se_type.title()
         
         col_stats = {
             "N. Obs.": n_obs,
@@ -217,6 +273,8 @@ def models2tab(models,
             "AIC": aic,
             "Std. Error": se_type
         }
+        if kind == "bound":
+            col_stats = {key: "" for key in col_stats}
         stats_dict[col_name] = col_stats
     
     stats_df = pd.DataFrame(stats_dict)
@@ -224,8 +282,24 @@ def models2tab(models,
     stats_df = stats_df.reindex(fit_stats)
     stats_df = stats_df.loc[~(stats_df == "").all(axis=1)]
     
-    # Append the summary statistics rows to the coefficient table.
-    tab = pd.concat([coef_table, stats_df])
+    # Append the summary statistics and, for pewate, the diagnostic blocks.
+    tab_parts = [coef_table, stats_df]
+    if has_pewate:
+        extra_rows = ["Diagnostics", "  N experimental (used)",
+                      "  N pre-exposure (used)", "  Z cells x V cells",
+                      "  Dropped share", "  Reliability R (pooled)",
+                      "  Linearity test p", "Sensitivity",
+                      "  Robustness k (tau_E0)",
+                      "  Robustness k (delta_1)",
+                      "  Robustness k (tau_E)",
+                      "  Robustness k (delta)"]
+        extra_stats = pd.DataFrame("", index=extra_rows,
+                                   columns=coef_table.columns)
+        for col_name, _, _, m, kind in final_columns:
+            if kind == "point":
+                extra_stats[col_name] = __models2tab_pewate_stats__(m, digits)
+        tab_parts.append(extra_stats)
+    tab = pd.concat(tab_parts)
     tab = tab.astype(str)
     tab = tab.reset_index(drop=False, names='Covars')
     tab['Covars'] = tab['Covars'].mask(tab['Covars'] == tab['Covars'].shift(), "")
@@ -261,6 +335,71 @@ def __model2tab_to_latex__(res, kws_latex):
             kws_latex["footnotes"]['r'] += [sig_marks()]
     tabl = res.to_latex(**kws_latex)
     return tabl
+
+
+def __models2tab_is_pewate_ate__(m):
+    return any(cls.__module__ == "pewate.estimate" and cls.__name__ == "ate"
+               for cls in type(m).__mro__)
+
+
+def __models2tab_extract_pewate__(m):
+    point, point_ci, bounds, bound_ci = {}, {}, {}, {}
+    for row in m.estimates.to_polars().iter_rows(named=True):
+        param = row["parameter"]
+        point[param] = (row["estimate"], row["se"], np.nan)
+        point_ci[param] = (row["low"], row["high"])
+        if np.isfinite(row["bound_low"]) and np.isfinite(row["bound_high"]):
+            bounds[param] = (row["bound_low"], row["bound_high"])
+            bound_ci[param] = (row["bound_ci_low"], row["bound_ci_high"])
+    return point, point_ci, bounds, bound_ci
+
+
+PEWATE_STRATA_PARAMETERS = ['tau_E0', 'delta_1', 'Delta_10']
+PEWATE_POPULATION_PARAMETERS = ['tau_E', 'delta', 'Delta']
+PEWATE_PARAMETER_GROUPS = {"Strata parameters": PEWATE_STRATA_PARAMETERS,
+                           "Population parameters": PEWATE_POPULATION_PARAMETERS}
+
+
+def __models2tab_group_pewate_params__(params):
+    # Move strata and population parameters (and their uncorrected
+    # versions) below header rows; indent them in the displayed labels.
+    grouped = {header: [p for p in params if p.removesuffix("_unc") in names]
+               for header, names in PEWATE_PARAMETER_GROUPS.items()}
+    in_group = {p for members in grouped.values() for p in members}
+    ordered = [p for p in params if p not in in_group]
+    labels = {}
+    for header, members in grouped.items():
+        if members:
+            ordered += [header] + members
+            labels |= {p: f"  {p}" for p in members}
+    return ordered, labels
+
+
+def __models2tab_pewate_stats__(m, digits):
+    diagnostics = m.diagnostics
+    robustness = {row["conclusion"]: row["k"] for row in
+                  m.sensitivity.table.to_polars().iter_rows(named=True)}
+    if m.sensitivity.population is not None:
+        robustness.update({row["conclusion"]: row["k"] for row in
+                           m.sensitivity.population.to_polars().iter_rows(named=True)})
+
+    def number(value):
+        return f"{value:.{digits}f}" if np.isfinite(value) else ""
+
+    return [
+        "",
+        f"{m.n['exp']} ({m.nobs})",
+        f"{m.n['pre']} ({m.nobs_pre})",
+        f"{m.K} × {m.M}",
+        f"{diagnostics['support']['dropped_share']:.1%}",
+        number(diagnostics['leverage']['R_pool']),
+        number(diagnostics['linearity']['p_global']),
+        "",
+        number(robustness['tau_E0']),
+        number(robustness['delta_1']),
+        number(robustness.get('tau_E', np.nan)),
+        number(robustness.get('delta', np.nan)),
+    ]
 
 def __models2tab_extract_model_results__(m):
     # Check if this is a multinomial model.
@@ -343,8 +482,32 @@ def __models2tab_combine_tables__(tab1, tab2):
 
 summary = models2tab
 
-def summary_tidy(models, alpha=0.05):
-    """Extract unrounded, tidy coefficient results from fitted statsmodels models.
+def summary_tidy(models, models_kws=None, **kwargs):
+    """Return a formatted model table, with point and bound columns for pewate.
+
+    Parameters
+    ----------
+    models : fitted model, list of fitted models, or dict
+        Fitted models, with dictionary keys used as column names.
+    models_kws : dict, optional
+        Options for a model type. Set
+        ``models_kws={'pewate': {'show_bounds': False}}`` to omit the
+        pewate bound columns. Point estimates, diagnostics, and robustness
+        statistics remain in the table.
+    **kwargs
+        Display options passed to :func:`models2tab`.
+
+    Returns
+    -------
+    tidypolars4sci.tibble or str
+        A formatted table. Use :func:`summary_long` for numeric,
+        one-row-per-parameter results.
+    """
+    return models2tab(models, models_kws=models_kws, **kwargs)
+
+
+def summary_long(models, alpha=0.05):
+    """Extract unrounded, tidy results from statsmodels and pewate fits.
 
     Parameters
     ----------
@@ -353,8 +516,9 @@ def summary_tidy(models, alpha=0.05):
         mapping from model names to fitted results.
     alpha : float, default 0.05
         Significance level for the confidence intervals (0.05 gives 95% CIs).
-        Intervals and statistics use each fitted model's covariance estimator
-        and inference distribution, including robust or clustered fits.
+        Statsmodels intervals and statistics use each fitted model's covariance
+        estimator and inference distribution. Pewate intervals are taken from
+        the fit, whose confidence level was set when it was estimated.
 
     Returns
     -------
@@ -362,15 +526,20 @@ def summary_tidy(models, alpha=0.05):
         One row per coefficient per model and, for multivariate results, per
         outcome. Columns are ``model``, ``outcome``, ``term``, ``estimate``,
         ``std_error``, ``statistic`` (t or z), ``pvalue``, ``ci_low``,
-        ``ci_high``, and ``nobs``. Outcome is null for single-equation models;
+        ``ci_high``, ``nobs``, ``bound_low``, ``bound_high``,
+        ``bound_ci_low``, and ``bound_ci_high``. Outcome is null for
+        single-equation models;
         MNLogit outcomes use the fitted model's non-reference category labels.
-        Confidence limits occupy separate numeric columns for further analysis.
+        Pewate fits use their parameter names as terms and include sharp bounds
+        and the outer CI of the identified set where available. Their
+        ``statistic`` and ``pvalue`` are null. Statsmodels bound columns are
+        null. Confidence limits occupy separate numeric columns.
         Original coefficient names and input model order are preserved.
 
     Examples
     --------
-    >>> summary_tidy(fitted_model)
-    >>> summary_tidy({"OLS": ols_result, "Logit": logit_result}, alpha=0.01)
+    >>> summary_long(fitted_model)
+    >>> summary_long({"OLS": ols_result, "Logit": logit_result}, alpha=0.01)
     """
 
     if not 0 < alpha < 1:
@@ -384,9 +553,28 @@ def summary_tidy(models, alpha=0.05):
 
     rows = []
     for model_name, m in named_models:
+        if __models2tab_is_pewate_ate__(m):
+            for result in m.estimates.to_polars().iter_rows(named=True):
+                rows.append({
+                    "model": str(model_name),
+                    "outcome": None,
+                    "term": str(result["parameter"]),
+                    "estimate": float(result["estimate"]),
+                    "std_error": float(result["se"]),
+                    "statistic": None,
+                    "pvalue": None,
+                    "ci_low": float(result["low"]),
+                    "ci_high": float(result["high"]),
+                    "nobs": float(m.nobs),
+                    **{key: (float(result[key]) if np.isfinite(result[key])
+                             else None)
+                       for key in ("bound_low", "bound_high",
+                                   "bound_ci_low", "bound_ci_high")},
+                })
+            continue
         if not all(hasattr(m, attr) for attr in
                    ("params", "bse", "tvalues", "pvalues", "conf_int")):
-            raise TypeError(f"{model_name!r} must be a fitted statsmodels result")
+            raise TypeError(f"{model_name!r} must be a fitted statsmodels or pewate result")
         params = np.asarray(m.params)
         if params.ndim not in (1, 2):
             raise ValueError("Model parameters must have one or two dimensions")
@@ -437,5 +625,7 @@ def summary_tidy(models, alpha=0.05):
               "estimate": pl.Float64, "std_error": pl.Float64,
               "statistic": pl.Float64, "pvalue": pl.Float64,
               "ci_low": pl.Float64, "ci_high": pl.Float64,
-              "nobs": pl.Float64}
+              "nobs": pl.Float64, "bound_low": pl.Float64,
+              "bound_high": pl.Float64, "bound_ci_low": pl.Float64,
+              "bound_ci_high": pl.Float64}
     return tp.from_polars(pl.DataFrame(rows, schema=schema))
