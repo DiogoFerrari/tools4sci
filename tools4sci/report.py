@@ -220,8 +220,8 @@ def models2tab(models,
     # Build the summary statistics for each column.
     stats_dict = {}
     for col_name, res, ci_res, m, kind in final_columns:
-        # Observations
-        n_obs = int(m.nobs) if kind != "bound" and hasattr(m, "nobs") else ""
+        # Observations (pewate sample sizes are in the Diagnostics block)
+        n_obs = int(m.nobs) if kind == "other" and hasattr(m, "nobs") else ""
         
         # R2 (adjusted) or pseudo R2
         if hasattr(m, "rsquared_adj"):
@@ -306,9 +306,9 @@ def models2tab(models,
     tab = tp.from_pandas(tab)
 
     if sanitize:
-        tab = tab.mutate(Covars = tp.map(['Covars'], lambda row:
+        tab = tab.mutate(Covars = tp.map(['Covars'], lambda covar:
                                          __models2tab_sanitize_string__(
-                                             s=row[0],
+                                             s=covar,
                                              option=sanitize_option
                                          )))
     if covar_labels is not None:
