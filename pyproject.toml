@@ -23,14 +23,18 @@ classifiers = [
 dependencies = [
 	 "altair",
 	 "ghostscript",
+	 "numpy",
 	 "pandas",
 	 "plotnine",
 	 "polars",
 	 "tidypolars4sci",
-	 "typing",
 	 "xlsxwriter",
 	 "vl-convert-python",
 ]
+
+[project.optional-dependencies]
+# tools4sci.cypher (not loaded by import tools4sci) needs R and rpy2
+r = ["rpy2"]
 
 [tool.setuptools.package-data]
 tidypolars4sci.data = ["*.csv", "*.rda"]
