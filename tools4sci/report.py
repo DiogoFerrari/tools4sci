@@ -338,7 +338,7 @@ def __model2tab_to_latex__(res, kws_latex):
 
 
 def __models2tab_is_pewate_ate__(m):
-    return any(cls.__module__ == "pewate.estimate" and cls.__name__ == "ate"
+    return any(cls.__module__ in ("preate.estimate", "pewate.estimate") and cls.__name__ == "ate"
                for cls in type(m).__mro__)
 
 
